@@ -1,4 +1,4 @@
-import { pool } from './db.js';
+import { pool, insertReturning } from './db.js';
 import bcrypt from 'bcryptjs';
 import fs from 'fs';
 import path from 'path';
@@ -38,15 +38,21 @@ export async function createStrategyPipeline({
   try {
     // 1. Inserir ou Atualizar Estratégia no Neon Postgres
     console.log(`1️⃣ Registrando Estratégia no Neon DB...`);
-    const stratRes = await pool.query(`
-      INSERT INTO strategies (slug, title, client_name, subtitle, meta_principal, territorio, file_path)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      ON CONFLICT (slug) DO UPDATE 
-      SET title = EXCLUDED.title, client_name = EXCLUDED.client_name, subtitle = EXCLUDED.subtitle,
-          meta_principal = EXCLUDED.meta_principal, territorio = EXCLUDED.territorio
-      RETURNING *
-    `, [cleanSlug, title, clientName, subtitle, metaPrincipal, territorio, `${cleanSlug}.html`]);
-    const strategy = stratRes.rows[0];
+    const existente = await pool.query('SELECT id FROM strategies WHERE slug = $1', [cleanSlug]);
+    let strategy;
+    if (existente.rows.length > 0) {
+      await pool.query(
+        `UPDATE strategies SET title = $1, client_name = $2, subtitle = $3, meta_principal = $4, territorio = $5
+         WHERE id = $6`,
+        [title, clientName, subtitle, metaPrincipal, territorio, existente.rows[0].id]
+      );
+      strategy = (await pool.query('SELECT * FROM strategies WHERE id = $1', [existente.rows[0].id])).rows[0];
+    } else {
+      strategy = await insertReturning('strategies', {
+        slug: cleanSlug, title, client_name: clientName, subtitle,
+        meta_principal: metaPrincipal, territorio, file_path: `${cleanSlug}.html`
+      });
+    }
 
     // 2. Inserir ou Atualizar Usuário Cliente
     console.log(`2️⃣ Criando Usuário e Senha Genérica...`);
@@ -59,11 +65,9 @@ export async function createStrategyPipeline({
       user = existingUser.rows[0];
       await pool.query('UPDATE users SET name = $1, password_hash = $2 WHERE id = $3', [clientName, passwordHash, user.id]);
     } else {
-      const newUserRes = await pool.query(
-        `INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'client') RETURNING *`,
-        [clientName, clientEmail.trim(), passwordHash]
-      );
-      user = newUserRes.rows[0];
+      user = await insertReturning('users', {
+        name: clientName, email: clientEmail.trim(), password_hash: passwordHash, role: 'client'
+      });
     }
 
     // 3. Vincular Acesso do Usuário à Estratégia

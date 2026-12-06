@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
-import { pool } from './db.js';
+import { pool, insertReturning } from './db.js';
 import { brevoService } from './brevo.js';
 
 dotenv.config();
@@ -54,6 +54,26 @@ function requireAdmin(req, res, next) {
 // Helper para montar URL base
 function getBaseUrl(req) {
   return `${req.protocol}://${req.get('host')}`;
+}
+
+// Anexa a cada usuário a lista das estratégias a que tem acesso: [{ id, title, slug }]
+async function withStrategies(users) {
+  if (users.length === 0) return users;
+  const ids = users.map((u) => u.id);
+  const marks = ids.map((_, i) => `$${i + 1}`).join(', ');
+  const links = await pool.query(`
+    SELECT sa.user_id, s.id, s.title, s.slug
+    FROM strategy_access sa
+    JOIN strategies s ON sa.strategy_id = s.id
+    WHERE sa.user_id IN (${marks})
+    ORDER BY sa.id
+  `, ids);
+  return users.map((u) => ({
+    ...u,
+    strategies: links.rows
+      .filter((l) => l.user_id === u.id)
+      .map((l) => ({ id: l.id, title: l.title, slug: l.slug })),
+  }));
 }
 
 // ==========================================
@@ -219,22 +239,18 @@ apiRouter.post('/auth/reset-password', async (req, res) => {
 apiRouter.get('/strategies', authenticateToken, async (req, res) => {
   try {
     if (req.user.role === 'admin') {
-      const result = await pool.query(`
-        SELECT 
-          s.*,
-          COALESCE(
-            json_agg(
-              json_build_object('id', u.id, 'name', u.name, 'email', u.email)
-            ) FILTER (WHERE u.id IS NOT NULL),
-            '[]'
-          ) as clients
-        FROM strategies s
-        LEFT JOIN strategy_access sa ON s.id = sa.strategy_id
-        LEFT JOIN users u ON sa.user_id = u.id
-        GROUP BY s.id
-        ORDER BY s.created_at DESC
+      const result = await pool.query(`SELECT * FROM strategies ORDER BY created_at DESC`);
+      const links = await pool.query(`
+        SELECT sa.strategy_id, u.id, u.name, u.email
+        FROM strategy_access sa
+        JOIN users u ON sa.user_id = u.id
       `);
-      return res.json(result.rows);
+      return res.json(result.rows.map((s) => ({
+        ...s,
+        clients: links.rows
+          .filter((l) => l.strategy_id === s.id)
+          .map((l) => ({ id: l.id, name: l.name, email: l.email })),
+      })));
     } else {
       const result = await pool.query(`
         SELECT s.*
@@ -268,19 +284,15 @@ apiRouter.post('/strategies', authenticateToken, requireAdmin, async (req, res) 
       return res.status(400).json({ error: 'Já existe uma estratégia com este slug/identificador.' });
     }
 
-    const result = await pool.query(`
-      INSERT INTO strategies (
-        slug, title, client_name, subtitle, description,
-        meta_principal, territorio, prazo, approach, logo_url, file_path
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-      RETURNING *
-    `, [
-      cleanSlug, title, client_name, subtitle || '', description || '',
-      meta_principal || '', territorio || '', prazo || '', approach || '',
-      logo_url || '/assets/logo.png', file_path || 'index.html'
-    ]);
+    const created = await insertReturning('strategies', {
+      slug: cleanSlug, title, client_name,
+      subtitle: subtitle || '', description: description || '',
+      meta_principal: meta_principal || '', territorio: territorio || '',
+      prazo: prazo || '', approach: approach || '',
+      logo_url: logo_url || '/assets/logo.png', file_path: file_path || 'index.html'
+    });
 
-    res.status(201).json(result.rows[0]);
+    res.status(201).json(created);
   } catch (err) {
     console.error('Erro ao criar estratégia:', err);
     res.status(500).json({ error: 'Erro ao criar estratégia.' });
@@ -316,22 +328,12 @@ apiRouter.delete('/strategies/:id', authenticateToken, requireAdmin, async (req,
 apiRouter.get('/users/clients', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const result = await pool.query(`
-      SELECT 
-        u.id, u.name, u.email, u.role, u.created_at,
-        COALESCE(
-          json_agg(
-            json_build_object('id', s.id, 'title', s.title, 'slug', s.slug)
-          ) FILTER (WHERE s.id IS NOT NULL),
-          '[]'
-        ) as strategies
-      FROM users u
-      LEFT JOIN strategy_access sa ON u.id = sa.user_id
-      LEFT JOIN strategies s ON sa.strategy_id = s.id
-      WHERE u.role = 'client'
-      GROUP BY u.id
-      ORDER BY u.created_at DESC
+      SELECT id, name, email, role, created_at
+      FROM users
+      WHERE role = 'client'
+      ORDER BY created_at DESC
     `);
-    res.json(result.rows);
+    res.json(await withStrategies(result.rows));
   } catch (err) {
     console.error('Erro ao listar clientes:', err);
     res.status(500).json({ error: 'Erro ao listar clientes.' });
@@ -354,11 +356,8 @@ apiRouter.post('/users/clients', authenticateToken, requireAdmin, async (req, re
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password.trim(), salt);
 
-    const userRes = await pool.query(
-      `INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'client') RETURNING id, name, email, role, created_at`,
-      [name, email.trim(), passwordHash]
-    );
-    const newUser = userRes.rows[0];
+    const { password_hash: _omit, ...newUser } =
+      await insertReturning('users', { name, email: email.trim(), password_hash: passwordHash, role: 'client' });
 
     let strategyTitle = '';
     if (strategyId) {
@@ -445,24 +444,14 @@ apiRouter.put('/users/clients/:id', authenticateToken, requireAdmin, async (req,
       }
     }
 
-    const updatedUser = await pool.query(`
-      SELECT 
-        u.id, u.name, u.email, u.role, u.created_at,
-        COALESCE(
-          json_agg(
-            json_build_object('id', s.id, 'title', s.title, 'slug', s.slug)
-          ) FILTER (WHERE s.id IS NOT NULL),
-          '[]'
-        ) as strategies
-      FROM users u
-      LEFT JOIN strategy_access sa ON u.id = sa.user_id
-      LEFT JOIN strategies s ON sa.strategy_id = s.id
-      WHERE u.id = $1
-      GROUP BY u.id
-    `, [id]);
+    const updatedUser = await pool.query(
+      `SELECT id, name, email, role, created_at FROM users WHERE id = $1`,
+      [id]
+    );
+    const [updatedWithStrategies] = await withStrategies(updatedUser.rows);
 
     res.json({
-      ...updatedUser.rows[0],
+      ...updatedWithStrategies,
       emailSent: emailResult?.ok || false,
       emailError: emailResult?.error || null
     });
@@ -515,11 +504,8 @@ apiRouter.post('/users/admins', authenticateToken, requireAdmin, async (req, res
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password.trim(), salt);
 
-    const userRes = await pool.query(
-      `INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'admin') RETURNING id, name, email, role, created_at`,
-      [name, email.trim(), passwordHash]
-    );
-    const newAdmin = userRes.rows[0];
+    const { password_hash: _omit, ...newAdmin } =
+      await insertReturning('users', { name, email: email.trim(), password_hash: passwordHash, role: 'admin' });
 
     if (sendEmail) {
       await brevoService.sendCredentialsEmail({
@@ -618,12 +604,14 @@ apiRouter.post('/briefings', async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
-      `INSERT INTO briefings (client_name, company_name, email, whatsapp, niche, status, data)
-       VALUES ($1, $2, $3, $4, $5, 'novo', $6)
-       RETURNING id, client_name, company_name, email, whatsapp, niche, status, created_at`,
-      [client_name.trim(), company_name.trim(), email.trim(), whatsapp || '', niche || '', JSON.stringify(data)]
-    );
+    const novo = await insertReturning('briefings', {
+      client_name: client_name.trim(), company_name: company_name.trim(), email: email.trim(),
+      whatsapp: whatsapp || '', niche: niche || '', status: 'novo', data: JSON.stringify(data)
+    });
+    const result = { rows: [{
+      id: novo.id, client_name: novo.client_name, company_name: novo.company_name, email: novo.email,
+      whatsapp: novo.whatsapp, niche: novo.niche, status: novo.status, created_at: novo.created_at
+    }] };
 
     res.status(201).json({
       success: true,
@@ -675,13 +663,14 @@ apiRouter.patch('/briefings/:id/status', authenticateToken, requireAdmin, async 
 
   try {
     const result = await pool.query(
-      `UPDATE briefings SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      `UPDATE briefings SET status = $1, updated_at = NOW() WHERE id = $2`,
       [status, id]
     );
-    if (result.rows.length === 0) {
+    const atualizado = await pool.query(`SELECT * FROM briefings WHERE id = $1`, [id]);
+    if (atualizado.rows.length === 0) {
       return res.status(404).json({ error: 'Briefing não encontrado.' });
     }
-    res.json(result.rows[0]);
+    res.json(atualizado.rows[0]);
   } catch (err) {
     console.error('Erro ao atualizar status do briefing:', err);
     res.status(500).json({ error: 'Erro ao atualizar status do briefing.' });
@@ -697,14 +686,18 @@ apiRouter.post('/briefings/:id/request-edit', authenticateToken, requireAdmin, a
     const editToken = crypto.randomBytes(24).toString('hex');
     const result = await pool.query(
       `UPDATE briefings SET edit_token = $1, status = 'aguardando_correcao', updated_at = NOW()
-       WHERE id = $2 RETURNING id, client_name, company_name, email, status`,
+       WHERE id = $2`,
       [editToken, id]
     );
-    if (result.rows.length === 0) {
+    const lido = await pool.query(
+      `SELECT id, client_name, company_name, email, status FROM briefings WHERE id = $1`,
+      [id]
+    );
+    if (lido.rows.length === 0) {
       return res.status(404).json({ error: 'Briefing não encontrado.' });
     }
 
-    const briefing = result.rows[0];
+    const briefing = lido.rows[0];
     const editUrl = `${getBaseUrl(req)}/briefing?editar=${editToken}`;
 
     let emailResult = null;
@@ -755,17 +748,17 @@ apiRouter.put('/briefings/edit/:token', async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
+    const alvo = await pool.query(`SELECT id FROM briefings WHERE edit_token = $1`, [req.params.token]);
+    if (alvo.rows.length === 0) {
+      return res.status(404).json({ error: 'Link de correção inválido ou já utilizado.' });
+    }
+    await pool.query(
       `UPDATE briefings
        SET client_name = $1, company_name = $2, email = $3, whatsapp = $4, niche = $5, data = $6,
            status = 'novo', edit_token = NULL, updated_at = NOW()
-       WHERE edit_token = $7
-       RETURNING id`,
-      [client_name.trim(), company_name.trim(), email.trim(), whatsapp || '', niche || '', JSON.stringify(data), req.params.token]
+       WHERE id = $7`,
+      [client_name.trim(), company_name.trim(), email.trim(), whatsapp || '', niche || '', JSON.stringify(data), alvo.rows[0].id]
     );
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Link de correção inválido ou já utilizado.' });
-    }
     res.json({ success: true, message: 'Briefing atualizado com sucesso! Obrigado pelas correções.' });
   } catch (err) {
     console.error('Erro ao salvar correção do briefing:', err);
@@ -776,8 +769,8 @@ apiRouter.put('/briefings/edit/:token', async (req, res) => {
 apiRouter.delete('/briefings/:id', authenticateToken, requireAdmin, async (req, res) => {
   const { id } = req.params;
   try {
-    const result = await pool.query(`DELETE FROM briefings WHERE id = $1 RETURNING id`, [id]);
-    if (result.rows.length === 0) {
+    const result = await pool.query(`DELETE FROM briefings WHERE id = $1`, [id]);
+    if (result.rowCount === 0) {
       return res.status(404).json({ error: 'Briefing não encontrado.' });
     }
     res.json({ message: 'Briefing excluído com sucesso.' });
