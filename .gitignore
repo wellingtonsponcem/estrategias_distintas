@@ -10,3 +10,6 @@ dist
 clientes/
 .claude/
 *.ogg
+
+# Backups locais da migração Neon → MySQL (dados de clientes)
+backups/
